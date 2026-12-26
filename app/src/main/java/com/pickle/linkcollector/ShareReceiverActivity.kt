@@ -24,18 +24,19 @@ class ShareReceiverActivity : Activity() {
 
         val res = LinkStore.addFromSharedText(this, sharedText)
         val total = res.totalCount
-        val target = LinkStore.DEFAULT_TARGET
+        val target = LinkStore.getTarget(this)
+        val dupMsg = LinkStore.dupMessage(res)
 
         val msg = when {
-            res.addedCount == 0 && res.dupCount > 0 -> "이미 있어요! ($total/$target)"
+            res.addedCount == 0 && dupMsg != null -> "$dupMsg ($total/$target)"
             res.addedCount == 0 -> "인식된 링크가 없어요"
-            res.dupCount > 0 -> "${res.addedCount}개 저장 · ${res.dupCount}개 중복 ($total/$target)"
+            dupMsg != null -> "${res.addedCount}개 저장 · $dupMsg ($total/$target)"
             else -> "저장됨! ($total/$target)"
         }
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
         if (res.addedCount > 0 && total >= target) {
-            LinkNotifications.showFullNotification(this, total)
+            BatchActions.onTargetReached(this, total)
         }
 
         finish()

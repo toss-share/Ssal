@@ -30,7 +30,7 @@ object LinkNotifications {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "링크 20개 달성 알림",
+                "링크 목표 달성 알림",
                 NotificationManager.IMPORTANCE_HIGH
             )
             context.getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)

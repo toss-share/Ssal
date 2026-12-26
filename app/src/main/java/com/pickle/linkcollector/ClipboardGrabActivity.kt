@@ -1,6 +1,7 @@
 package com.pickle.linkcollector
 
 import android.app.Activity
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
@@ -17,7 +18,7 @@ import android.widget.Toast
  *
  * Android 10+ 에서는 FLAG_NOT_FOCUSABLE 오버레이(버블)가 클립보드를 읽을 수 없기 때문에,
  * 실제 포커스를 가진 이 액티비티가 onWindowFocusChanged(true) 시점에 클립보드를 읽고
- * 링크 저장 → 진동/토스트 → 즉시 finish() 한다. (인스타 화면 위에 깜빡임 없음)
+ * 링크 저장 → 진동/토스트 → (설정 ON이면) 클립보드 비우기 → 즉시 finish() 한다.
  */
 class ClipboardGrabActivity : Activity() {
 
@@ -94,12 +95,13 @@ class ClipboardGrabActivity : Activity() {
 
         val res = LinkStore.addFromSharedText(this, urls.first())
         val total = res.totalCount
-        val target = LinkStore.DEFAULT_TARGET
+        val target = LinkStore.getTarget(this)
+        val dupMsg = LinkStore.dupMessage(res)
 
         when {
-            res.addedCount == 0 && res.dupCount > 0 -> {
+            res.addedCount == 0 && dupMsg != null -> {
                 vibrate(25)
-                Toast.makeText(this, "이미 담은 링크예요", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, dupMsg, Toast.LENGTH_SHORT).show()
             }
 
             res.addedCount == 0 -> {
@@ -109,8 +111,12 @@ class ClipboardGrabActivity : Activity() {
 
             total >= target -> {
                 vibrate(60)
-                Toast.makeText(this, "20개 달성! 피클로 보내세요", Toast.LENGTH_LONG).show()
-                LinkNotifications.showFullNotification(this, total)
+                val autoShared = BatchActions.onTargetReached(this, total)
+                if (autoShared) {
+                    Toast.makeText(this, "${target}개 달성! 피클 공유창을 열어요", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "${target}개 달성! 피클로 보내세요", Toast.LENGTH_LONG).show()
+                }
             }
 
             else -> {
@@ -119,7 +125,25 @@ class ClipboardGrabActivity : Activity() {
             }
         }
 
+        // 담은 뒤(또는 중복 확인 완료 뒤) 클립보드 자동 비우기 (기본 ON)
+        if (LinkStore.isClearClipboard(this)) {
+            clearClipboard()
+        }
+
         finishNow()
+    }
+
+    private fun clearClipboard() {
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                cm.clearPrimaryClip()
+            } else {
+                @Suppress("DEPRECATION")
+                cm.setPrimaryClip(ClipData.newPlainText("", ""))
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun finishNow() {

@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -16,8 +17,14 @@ import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.service.quicksettings.TileService
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -33,9 +40,11 @@ import kotlin.math.hypot
 import kotlin.math.max
 
 /**
- * 화면 위에 떠 있는 N/20 원형 버블 (포그라운드 서비스).
- * - 드래그: 위치 이동(떼면 가까운 좌/우 가장자리로 스냅)
+ * 화면 위에 떠 있는 N/목표 원형 버블 (포그라운드 서비스).
+ * - 드래그: 위치 이동. 드래그를 시작하면 하단 중앙에 ✕ 닫기 타겟이 뜨고, 그 안에서 떼면 버블 종료.
+ *         바깥에서 떼면 기존처럼 좌/우 가장자리로 스냅.
  * - 탭: ClipboardGrabActivity 실행 → 클립보드의 링크를 LinkStore에 저장
+ * - 길게 누르기(600ms): 방금 담은 마지막 1개 취소(Undo)
  */
 class FloatingBubbleService : Service() {
 
@@ -50,7 +59,24 @@ class FloatingBubbleService : Service() {
     private var startX = 0
     private var startY = 0
     private var moved = false
+    private var longPressFired = false
     private var lastTapAt = 0L
+
+    // 닫기 타겟 오버레이
+    private var closeView: TextView? = null
+    private var closeParams: WindowManager.LayoutParams? = null
+    private var closeCenterX = 0
+    private var closeCenterY = 0
+    private var hoveringClose = false
+
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val longPressRunnable = Runnable {
+        if (!moved && bubble != null) {
+            longPressFired = true
+            onBubbleLongPress()
+        }
+    }
 
     private val touchSlop: Int by lazy { ViewConfiguration.get(this).scaledTouchSlop }
 
@@ -92,6 +118,7 @@ class FloatingBubbleService : Service() {
 
         ensureBubble()
         isRunning = true
+        requestTileUpdate(this)
         refreshBubble()
         return START_STICKY
     }
@@ -99,6 +126,9 @@ class FloatingBubbleService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         isRunning = false
+        requestTileUpdate(this)
+        handler.removeCallbacks(longPressRunnable)
+        hideCloseTarget()
         removeBubble()
         if (receiverRegistered) {
             try {
@@ -130,7 +160,7 @@ class FloatingBubbleService : Service() {
                 "링크담기 플로팅 버튼",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "화면 위 N/20 버블을 켜 둔 동안 표시되는 알림"
+                description = "화면 위 N/목표 버블을 켜 둔 동안 표시되는 알림"
                 setShowBadge(false)
             }
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
@@ -160,7 +190,7 @@ class FloatingBubbleService : Service() {
     }
 
     private fun buildNotification(count: Int): Notification {
-        val target = LinkStore.DEFAULT_TARGET
+        val target = LinkStore.getTarget(this)
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -203,6 +233,14 @@ class FloatingBubbleService : Service() {
 
     // ---------------------------------------------------------------- bubble window
 
+    private fun overlayType(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
     private fun ensureBubble() {
         if (bubble != null) {
             refreshBubble()
@@ -214,12 +252,7 @@ class FloatingBubbleService : Service() {
         val lp = WindowManager.LayoutParams(
             size,
             size,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            } else {
-                @Suppress("DEPRECATION")
-                WindowManager.LayoutParams.TYPE_PHONE
-            },
+            overlayType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
@@ -264,7 +297,7 @@ class FloatingBubbleService : Service() {
 
     private fun refreshBubble() {
         val count = countNow()
-        val target = LinkStore.DEFAULT_TARGET
+        val target = LinkStore.getTarget(this)
         bubble?.let { view ->
             view.text = "$count/$target"
             view.background = bubbleDrawable(count >= target)
@@ -274,7 +307,7 @@ class FloatingBubbleService : Service() {
 
     private fun bubbleDrawable(full: Boolean): GradientDrawable {
         val bg = if (full) {
-            Color.parseColor("#D91FC77C") // 20개 이상: 반투명 초록 강조
+            Color.parseColor("#D91FC77C") // 목표 달성: 반투명 초록 강조
         } else {
             Color.parseColor("#D97C4DFF") // 반투명 보라
         }
@@ -284,6 +317,100 @@ class FloatingBubbleService : Service() {
             setStroke(dp(1.5f).coerceAtLeast(2), Color.parseColor("#99FFFFFF"))
         }
     }
+
+    // ---------------------------------------------------------------- ✕ 닫기 타겟
+
+    private fun showCloseTarget() {
+        if (closeView != null) return
+        val wm = windowManager ?: return
+        val (sw, sh) = screenSize()
+        val size = dp(CLOSE_SIZE_DP)
+        closeCenterX = sw / 2
+        closeCenterY = sh - dp(CLOSE_BOTTOM_MARGIN_DP) - size / 2
+
+        val lp = WindowManager.LayoutParams(
+            size,
+            size,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = closeCenterX - size / 2
+            y = closeCenterY - size / 2
+        }
+
+        val view = TextView(this).apply {
+            text = "✕"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+            includeFontPadding = false
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#CCE53935"))
+                setStroke(dp(2f).coerceAtLeast(2), Color.parseColor("#FFFF8A80"))
+            }
+        }
+
+        try {
+            wm.addView(view, lp)
+        } catch (_: Exception) {
+            return
+        }
+        closeView = view
+        closeParams = lp
+        hoveringClose = false
+    }
+
+    private fun resizeCloseTarget(large: Boolean) {
+        val wm = windowManager ?: return
+        val view = closeView ?: return
+        val lp = closeParams ?: return
+        val size = dp(if (large) CLOSE_SIZE_LARGE_DP else CLOSE_SIZE_DP)
+        if (lp.width == size && lp.height == size) return
+        lp.width = size
+        lp.height = size
+        lp.x = closeCenterX - size / 2
+        lp.y = closeCenterY - size / 2
+        try {
+            wm.updateViewLayout(view, lp)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun hideCloseTarget() {
+        val view = closeView ?: return
+        try {
+            windowManager?.removeView(view)
+        } catch (_: Exception) {
+        }
+        closeView = null
+        closeParams = null
+        hoveringClose = false
+    }
+
+    private fun updateCloseHover() {
+        if (closeView == null) return
+        val lp = layoutParams ?: return
+        val bubbleCx = lp.x + lp.width / 2f
+        val bubbleCy = lp.y + lp.height / 2f
+        val dist = hypot(
+            (bubbleCx - closeCenterX).toDouble(),
+            (bubbleCy - closeCenterY).toDouble()
+        )
+        val inside = dist <= dp(CLOSE_HIT_RADIUS_DP)
+        if (inside != hoveringClose) {
+            hoveringClose = inside
+            resizeCloseTarget(inside)
+            if (inside) vibrate(20)
+        }
+    }
+
+    // ---------------------------------------------------------------- touch
 
     private fun onBubbleTouch(view: View, event: MotionEvent): Boolean {
         val wm = windowManager ?: return false
@@ -295,14 +422,22 @@ class FloatingBubbleService : Service() {
                 startX = lp.x
                 startY = lp.y
                 moved = false
+                longPressFired = false
+                hoveringClose = false
+                handler.removeCallbacks(longPressRunnable)
+                handler.postDelayed(longPressRunnable, LONG_PRESS_MS)
                 return true
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (longPressFired) return true
                 val dx = event.rawX - downRawX
                 val dy = event.rawY - downRawY
                 if (!moved && hypot(dx, dy) > touchSlop) {
                     moved = true
+                    handler.removeCallbacks(longPressRunnable)
+                    showCloseTarget()
+                    vibrate(10)
                 }
                 if (moved) {
                     val (sw, sh) = screenSize()
@@ -312,13 +447,25 @@ class FloatingBubbleService : Service() {
                         wm.updateViewLayout(view, lp)
                     } catch (_: Exception) {
                     }
+                    updateCloseHover()
                 }
                 return true
             }
 
             MotionEvent.ACTION_UP -> {
+                handler.removeCallbacks(longPressRunnable)
+                if (longPressFired) {
+                    longPressFired = false
+                    return true
+                }
                 if (moved) {
-                    snapToEdge()
+                    val overClose = hoveringClose
+                    hideCloseTarget()
+                    if (overClose) {
+                        stopFromBubble()
+                    } else {
+                        snapToEdge()
+                    }
                 } else {
                     onBubbleTap()
                 }
@@ -326,11 +473,36 @@ class FloatingBubbleService : Service() {
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                handler.removeCallbacks(longPressRunnable)
+                longPressFired = false
+                hideCloseTarget()
                 if (moved) snapToEdge()
                 return true
             }
         }
         return false
+    }
+
+    private fun stopFromBubble() {
+        setEnabled(this, false)
+        Toast.makeText(this, "플로팅 버튼을 껐어요", Toast.LENGTH_SHORT).show()
+        stopSelf()
+    }
+
+    private fun onBubbleLongPress() {
+        vibrate(45)
+        val res = LinkStore.undoLast(this)
+        val target = LinkStore.getTarget(this)
+        if (res == null) {
+            Toast.makeText(this, "되돌릴 링크가 없어요", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(
+                this,
+                "방금 담은 1개 취소! (${res.totalCount}/$target)",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        refreshBubble()
     }
 
     private fun snapToEdge() {
@@ -400,6 +572,26 @@ class FloatingBubbleService : Service() {
         resources.displayMetrics
     ).toInt()
 
+    private fun vibrate(durationMs: Long) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                val v = vm?.defaultVibrator ?: return
+                v.vibrate(VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                val v = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    v.vibrate(VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE))
+                } else {
+                    @Suppress("DEPRECATION")
+                    v.vibrate(durationMs)
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     companion object {
         const val ACTION_START = "com.pickle.linkcollector.action.START_FLOATING"
         const val ACTION_STOP = "com.pickle.linkcollector.action.STOP_FLOATING"
@@ -408,6 +600,12 @@ class FloatingBubbleService : Service() {
         private const val NOTIF_ID = 2001
         private const val PREF_NAME = "pickle_floating_prefs"
         private const val KEY_ENABLED = "enabled"
+
+        private const val LONG_PRESS_MS = 600L
+        private const val CLOSE_SIZE_DP = 56f
+        private const val CLOSE_SIZE_LARGE_DP = 72f
+        private const val CLOSE_HIT_RADIUS_DP = 68f
+        private const val CLOSE_BOTTOM_MARGIN_DP = 110f
 
         @Volatile
         var isRunning: Boolean = false
@@ -421,6 +619,17 @@ class FloatingBubbleService : Service() {
                 .edit()
                 .putBoolean(KEY_ENABLED, enabled)
                 .apply()
+            requestTileUpdate(context)
+        }
+
+        fun requestTileUpdate(context: Context) {
+            try {
+                TileService.requestListeningState(
+                    context,
+                    ComponentName(context, FloatingBubbleTileService::class.java)
+                )
+            } catch (_: Exception) {
+            }
         }
     }
 }
