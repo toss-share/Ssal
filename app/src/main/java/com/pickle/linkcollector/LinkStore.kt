@@ -1,6 +1,7 @@
 package com.pickle.linkcollector
 
 import android.content.Context
+import android.content.Intent
 import org.json.JSONArray
 import java.util.regex.Pattern
 
@@ -8,6 +9,9 @@ object LinkStore {
     private const val PREF_NAME = "pickle_link_store"
     private const val KEY_LINKS = "links_json"
     const val DEFAULT_TARGET = 20
+
+    /** 링크 목록이 바뀔 때마다 앱 내부(플로팅 버블 서비스 등)에 보내는 브로드캐스트 */
+    const val ACTION_LINKS_CHANGED = "com.pickle.linkcollector.action.LINKS_CHANGED"
 
     private val URL_PATTERN = Pattern.compile("https?://\\S+")
     private val IG_SHORTCODE_PATTERN =
@@ -67,6 +71,16 @@ object LinkStore {
             .edit()
             .putString(KEY_LINKS, arr.toString())
             .apply()
+        notifyChanged(context)
+    }
+
+    fun notifyChanged(context: Context) {
+        try {
+            context.sendBroadcast(
+                Intent(ACTION_LINKS_CHANGED).setPackage(context.packageName)
+            )
+        } catch (_: Exception) {
+        }
     }
 
     fun addFromSharedText(context: Context, rawText: String): AddResult {

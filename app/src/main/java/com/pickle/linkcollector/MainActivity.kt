@@ -8,14 +8,17 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.ActivityCompat
@@ -25,16 +28,20 @@ class MainActivity : Activity() {
 
     private lateinit var countText: TextView
     private lateinit var listContainer: LinearLayout
+    private lateinit var floatingSwitch: Switch
+    private var pendingOverlayRequest = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestNotifPermissionIfNeeded()
         setContentView(buildUi())
+        updateFloatingSwitch()
     }
 
     override fun onResume() {
         super.onResume()
         refreshList()
+        syncFloatingState()
     }
 
     private fun dp(value: Int): Int = TypedValue.applyDimension(
@@ -75,6 +82,14 @@ class MainActivity : Activity() {
             setPadding(0, dp(2), 0, dp(10))
         }
         root.addView(countText)
+
+        root.addView(
+            buildFloatingRow(),
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+        )
 
         val hint = TextView(this).apply {
             text = "인스타에서 공유 → '링크담기' 1탭으로 자동 누적 (중복 자동 컷)"
@@ -152,6 +167,121 @@ class MainActivity : Activity() {
         root.addView(scroll)
 
         return root
+    }
+
+    private fun buildFloatingRow(): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(Color.parseColor("#1D1B29"), 14)
+            setPadding(dp(14), dp(8), dp(10), dp(8))
+        }
+
+        val label = TextView(this).apply {
+            text = "🫧 플로팅 버튼 (화면 위 N/20)"
+            setTextColor(Color.parseColor("#ECEAF5"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        }
+        row.addView(label, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        floatingSwitch = Switch(this).apply {
+            showText = false
+            setOnCheckedChangeListener { _, isChecked -> onFloatingToggled(isChecked) }
+        }
+        row.addView(
+            floatingSwitch,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        return row
+    }
+
+    private fun updateFloatingSwitch() {
+        if (!::floatingSwitch.isInitialized) return
+        val checked = FloatingBubbleService.isEnabled(this) && Settings.canDrawOverlays(this)
+        floatingSwitch.setOnCheckedChangeListener(null)
+        floatingSwitch.isChecked = checked
+        floatingSwitch.setOnCheckedChangeListener { _, isChecked -> onFloatingToggled(isChecked) }
+    }
+
+    private fun syncFloatingState() {
+        val enabled = FloatingBubbleService.isEnabled(this)
+        val canOverlay = Settings.canDrawOverlays(this)
+
+        if (pendingOverlayRequest) {
+            pendingOverlayRequest = false
+            if (canOverlay) {
+                startFloating(showToast = true)
+                return
+            }
+            FloatingBubbleService.setEnabled(this, false)
+            Toast.makeText(this, "권한이 없으면 플로팅 버튼을 켤 수 없어요", Toast.LENGTH_SHORT).show()
+            updateFloatingSwitch()
+            return
+        }
+
+        if (enabled) {
+            if (canOverlay) {
+                if (!FloatingBubbleService.isRunning) {
+                    startFloating(showToast = false)
+                    return
+                }
+            } else {
+                FloatingBubbleService.setEnabled(this, false)
+            }
+        }
+        updateFloatingSwitch()
+    }
+
+    private fun onFloatingToggled(checked: Boolean) {
+        if (checked) {
+            if (!Settings.canDrawOverlays(this)) {
+                pendingOverlayRequest = true
+                updateFloatingSwitch()
+                Toast.makeText(this, "다른 앱 위에 표시 권한을 허용해 주세요", Toast.LENGTH_LONG).show()
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                try {
+                    startActivity(intent)
+                } catch (e: Exception) {
+                    try {
+                        startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+                    } catch (_: Exception) {
+                    }
+                }
+                return
+            }
+            startFloating(showToast = true)
+        } else {
+            stopFloating()
+        }
+    }
+
+    private fun startFloating(showToast: Boolean) {
+        FloatingBubbleService.setEnabled(this, true)
+        val intent = Intent(this, FloatingBubbleService::class.java)
+            .setAction(FloatingBubbleService.ACTION_START)
+        try {
+            ContextCompat.startForegroundService(this, intent)
+            if (showToast) {
+                Toast.makeText(this, "플로팅 버튼을 켰어요! 인스타 화면에서 버블을 탭해 보세요", Toast.LENGTH_SHORT).show()
+            }
+        } catch (e: Exception) {
+            FloatingBubbleService.setEnabled(this, false)
+            Toast.makeText(this, "플로팅 버튼을 켜지 못했어요", Toast.LENGTH_SHORT).show()
+        }
+        updateFloatingSwitch()
+    }
+
+    private fun stopFloating() {
+        FloatingBubbleService.setEnabled(this, false)
+        try {
+            stopService(Intent(this, FloatingBubbleService::class.java))
+        } catch (_: Exception) {
+        }
+        updateFloatingSwitch()
+        Toast.makeText(this, "플로팅 버튼을 껐어요", Toast.LENGTH_SHORT).show()
     }
 
     private fun refreshList() {
